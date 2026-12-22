@@ -27,4 +27,3 @@ services:
 networks:
   pg-network:
     name: pg-network
-    external: true

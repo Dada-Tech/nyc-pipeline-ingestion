@@ -3,3 +3,5 @@
 /my_taxi_postgres_data
 
 .idea
+__pycache__/
+.pytest_cache/

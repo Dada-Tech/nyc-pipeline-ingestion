@@ -1,58 +1,63 @@
-# Data Ingestion Pipeline: New York City Data
-Data Ingestion Pipeline for New York City Data | Preprocessed and Deployed to Docker | Data Warehouse | Data Lake | PSQL | SQL
+# NYC Taxi Data Ingestion Pipeline
 
-[View Pipeline](https://github.com/Dada-Tech/ny-pipeline-ingestion/blob/main/ingest_data.py)  
-[View Notebook](https://github.com/Dada-Tech/ny-pipeline-ingestion/blob/main/psql-workbench.ipynb)
+A Dockerized pipeline that downloads New York City taxi trip data, cleans it, and loads it into PostgreSQL in batches.
 
-![banner](pipeline-banner.png)  
+![Blue pipes on a grid](pipeline-banner.png)
 
-## Description
-Automated ML saves countless hours of debugging, and prevents tedious work that need not be repeated.
-This project is a data ingestion pipeline that takes open city data, preprocesses it and puts it ingests it into a data warehouse.
+## What it does
 
-## Goals
-* Create a real, usable and scalable data ingestion pipeline
-* Handle both .csv and .parquet file formats for robustness
-* Deploy the pipeline script in Docker for reliability across different environments
-* Dockerize the Data Warehouse
-* Dockerize a Data management solution to ensure services and data all works together nicely
+* **Reads CSV and Parquet**, detecting the format from the file name
+* **Loads in batches** of 100,000 rows, so large files don't have to fit in memory
+* **Converts pickup and drop-off times** to real timestamps, for both yellow and green taxi files
+* **Loads all or nothing:** each run is one transaction, so a failed load leaves the existing table as it was
+* **Is safe to rerun:** loading the same file again replaces the table and doesn't duplicate rows
 
-# Examples
-`export URL="https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-01.parquet"`
+## Run it
 
-`Docker build -t taxi_ingest:v1`
+Start PostgreSQL and pgAdmin:
 
-`docker run -it \
---network=pg-network \
---name=data_ingest \
-taxi_ingest:v1 \
---user=root \
---password=root \
---host=pg-db \
---port=5432 \
---db=ny_taxi \
---table_name=yellow_taxi_trips \
---url=${URL}`
+```bash
+docker compose up -d
+```
 
-Ideally it would be set with environment file and used from the docker compose service
+Build the pipeline image:
 
-# Breakdown:
-## Pipeline:
-This is a robust data ingestion pipeline that can handle and preprocess data of many different formats
+```bash
+docker build -t taxi_ingest:v1 .
+```
 
-## Jupyter Notebook
-This is to have proof of concept and thoroughly test the pipeline steps before deploying a final product
+Load a month of trips:
 
-## Docker Compose Services
-* postgres
-  * Postgres DB
-* pgadmin
-  * Data Management tool
- 
-## Dockerfile
-Contains the instructions to build and run the data ingestion script.
+```bash
+docker run --rm --network=pg-network taxi_ingest:v1 \
+  --user=root \
+  --password=root \
+  --host=pg-db \
+  --db=ny_taxi \
+  --table_name=yellow_taxi_trips \
+  --url=https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-01.parquet
+```
 
-## Data Dictionary
-[Data Dictionary](https://github.com/Dada-Tech/ny-pipeline-ingestion/blob/main/data_dictionary_trip_records_yellow.pdf)
+To query the data, open pgAdmin at http://localhost:8080 and add a server with the host `pg-db`. The logins are in `docker-compose.yml` and are for local development only.
 
+To load a file you already have, run the script directly and use `--file` instead of `--url`. The password can also come from the `POSTGRES_PASSWORD` environment variable.
 
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+pytest
+```
+
+The tests check that every row and column arrives for both formats, including files that are smaller than, equal to, and larger than one batch.
+
+## What's in this repo
+
+| File | What it is |
+| :-- | :-- |
+| [`ingest_data.py`](ingest_data.py) | The pipeline |
+| [`tests/`](tests) | Tests for the pipeline |
+| [`docker-compose.yml`](docker-compose.yml) | PostgreSQL and pgAdmin |
+| [`Dockerfile`](Dockerfile) | Image that runs the pipeline |
+| [`psql-workbench.ipynb`](psql-workbench.ipynb) | Early exploration, before the steps became a script |
+| [Data dictionary](data_dictionary_trip_records_yellow.pdf) | What each yellow taxi column means |

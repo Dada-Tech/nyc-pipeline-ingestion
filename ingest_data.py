@@ -1,157 +1,144 @@
 #!/usr/bin/env python
-# coding: utf-8
+"""Load NYC taxi trip data (CSV or Parquet) into PostgreSQL in batches."""
 
 import argparse
-from time import time
-import pandas as pd
-from sqlalchemy import create_engine
 import os
+import shutil
+import tempfile
+import urllib.request
+from time import time
+
+import pandas as pd
 import pyarrow.parquet as pq
+from sqlalchemy import URL, create_engine
+
+BATCH_SIZE = 100_000
+
+# Yellow taxi files use the "tpep" prefix, green taxi files use "lpep"
+DATETIME_COLUMNS = [
+    'tpep_pickup_datetime', 'tpep_dropoff_datetime',
+    'lpep_pickup_datetime', 'lpep_dropoff_datetime',
+]
 
 
-def main(params):
-    user = params.user
-    password = params.password
-    host = params.host
-    port = params.port
-    db = params.db
-    table_name = params.table_name
-    url = params.url
-    is_parquet = params.parquet
+def detect_format(path):
+    """
+    Work out the file format from its extension
+    :param path: file path or url
+    :return: "parquet" or "csv"
+    """
+    name = path.split('?')[0].lower()
 
-    batch_size = 100000
+    if name.endswith('.parquet'):
+        return 'parquet'
+    if name.endswith(('.csv', '.csv.gz')):
+        return 'csv'
+    raise ValueError(f'Unsupported file type: {path}. Use .parquet, .csv or .csv.gz')
 
-    data_filename = f'output.{"parquet" if is_parquet else "csv"}'
 
-    # if no url specified, assume local file
-    if len(url) == 0:
-        # download csv
-        os.system(f'wget {url} -O {data_filename} --no-check-certificate')
+def download(url, directory):
+    """
+    Download a file
+    :param url: url of the data file
+    :param directory: folder to save it in
+    :return: path of the downloaded file
+    """
+    path = os.path.join(directory, os.path.basename(url.split('?')[0]))
+    print(f'downloading {url}')
 
-    # SQL Alchemy
-    engine = create_engine(f'postgresql://{user}:{password}@{host}:{port}/{db}')
+    with urllib.request.urlopen(url) as response, open(path, 'wb') as file:
+        shutil.copyfileobj(response, file)
 
-    # get file iterator for parquet or csv file
-    if is_parquet:
-        parquet_file = pq.ParquetFile(data_filename)
-        df_iter = parquet_file.iter_batches(batch_size=batch_size)
+    return path
 
-        # insert heading
-        df = next(df_iter).to_pandas()
-        insert_header(
-            df=df, table_name=table_name, engine=engine, is_parquet=True)
 
-        # insert all chunks iteratively
-        while True:
-            try:
-                df = next(df_iter).to_pandas()
-                insert_batch(df=df, table_name=table_name,
-                             engine=engine, is_parquet=True)
-            except StopIteration:
-                print("Finished inserting all parquet batches.")
-                break
+def read_batches(path, batch_size=BATCH_SIZE):
+    """
+    Read a data file one batch at a time, so large files never have to fit in memory
+    :param path: path of the data file
+    :param batch_size: max rows per batch
+    :return: generator of dataframes
+    """
+    if detect_format(path) == 'parquet':
+        with pq.ParquetFile(path) as parquet_file:
+            for batch in parquet_file.iter_batches(batch_size=batch_size):
+                yield batch.to_pandas()
     else:
-        df_iter = pd.read_csv(
-            data_filename, iterator=True, chunksize=batch_size)
-
-        # insert heading
-        df = next(df_iter)
-        insert_header(df=df, table_name=table_name, engine=engine)
-
-        # insert all chunks iteratively
-        while True:
-            try:
-                df = next(df_iter)
-                insert_batch(df=df, table_name=table_name, engine=engine)
-            except StopIteration:
-                print("Finished inserting all csv batches.")
-                break
+        with pd.read_csv(path, chunksize=batch_size) as reader:
+            yield from reader
 
 
-def preprocess(df, is_parquet):
+def preprocess(df):
     """
-    Preprocess a df in-place
-    :param df: df to preprocess in-place
-    :param is_parquet: extra preprocessing for parquet files
-    :return:
+    Convert pickup and drop off columns to timestamps
+    :param df: raw batch
+    :return: cleaned batch
     """
-
-    # Convert pickup/drop off datetime to "TIMESTAMP" data type
-    df.tpep_pickup_datetime = pd.to_datetime(df.tpep_pickup_datetime)
-    df.tpep_dropoff_datetime = pd.to_datetime(df.tpep_dropoff_datetime)
-
-    if is_parquet:
-        preprocess_parquet(df)
+    columns = [col for col in DATETIME_COLUMNS if col in df.columns]
+    return df.assign(**{col: pd.to_datetime(df[col]) for col in columns})
 
 
-def preprocess_parquet(df):
+def ingest(path, table_name, engine, batch_size=BATCH_SIZE):
     """
-    Preprocess a parquet file
-    :param df:
-    :return:
+    Load a data file into a table, replacing the table if it exists.
+    Everything runs in one transaction, so a failure leaves the old table untouched.
+    :param path: path of the data file
+    :param table_name: table to load into
+    :param engine: SQLAlchemy engine
+    :param batch_size: max rows per batch
+    :return: number of rows loaded
     """
+    total_rows = 0
 
-    # Drop the extra "index" column
-    df.drop(df.columns[0], axis=1, inplace=True)
+    with engine.begin() as connection:
+        for i, df in enumerate(read_batches(path, batch_size)):
+            t_start = time()
 
+            # the first batch creates the table, the rest are appended to it
+            preprocess(df).to_sql(name=table_name, con=connection, index=False,
+                                  if_exists='replace' if i == 0 else 'append')
 
-def insert_header(df, table_name, engine, is_parquet=False):
-    """
-    Insert just the header into a DB
-    :param df:
-    :param table_name:
-    :param engine:
-    :param is_parquet:
-    :return:
-    """
+            total_rows += len(df)
+            print(f'batch {i + 1}: {len(df)} rows in {time() - t_start:.2f}s')
 
-    # Preprocess chunk
-    preprocess(df, is_parquet=is_parquet)
-
-    # insert just the row headers first
-    df.head(0).to_sql(name=table_name, con=engine, if_exists='replace')
-    print('inserted row header inserted')
+    print(f'finished: {total_rows} rows loaded into {table_name}')
+    return total_rows
 
 
-def insert_batch(df, table_name, engine, is_parquet=False):
-    """
-    Upload a batch of data from a dataframe to the database
-
-    :param df: data frame
-    :param table_name: table name
-    :param engine: engine
-    :param is_parquet: if the file is .parquet
-    """
-    t_start = time()
-
-    # Preprocess chunk
-    preprocess(df, is_parquet=is_parquet)
-
-    # insert
-    df.to_sql(name=table_name, con=engine, if_exists='append')
-    t_end = time()
-
-    print('inserted another chunk... %.3f seconds' % (t_end - t_start))
-
-
-if __name__ == '__main__':
+def parse_args(args=None):
     parser = argparse.ArgumentParser(
         description='Ingest CSV or Parquet data to Postgres.')
 
-    parser.add_argument('--user', help='username for postgres')
-    parser.add_argument('--password', help='password for postgres')
-    parser.add_argument('--host', help='host for postgres')
-    parser.add_argument('--port', type=int, help='port for postgres')
-    parser.add_argument('--db', help='database name for postgres')
-    parser.add_argument('--table_name', help='table name for postgres')
-    parser.add_argument('--url', nargs='?', help='url of the data file')
-    parser.add_argument('--parquet', type=bool, nargs='?', const=True,
-                        default=True,
-                        help='if the data file is parquet')
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--url', help='url of the data file')
+    source.add_argument('--file', help='path of a local data file')
 
-    args = parser.parse_args()
+    parser.add_argument('--user', required=True, help='username for postgres')
+    parser.add_argument('--password', default=os.environ.get('POSTGRES_PASSWORD'),
+                        help='password for postgres (default: $POSTGRES_PASSWORD)')
+    parser.add_argument('--host', default='localhost', help='host for postgres')
+    parser.add_argument('--port', type=int, default=5432, help='port for postgres')
+    parser.add_argument('--db', required=True, help='database name for postgres')
+    parser.add_argument('--table_name', required=True, help='table to load into')
 
-    main(args)
-
+    return parser.parse_args(args)
 
 
+def main(params):
+    # fail on an unsupported file type before downloading anything
+    detect_format(params.url or params.file)
+
+    engine = create_engine(URL.create(
+        'postgresql', username=params.user, password=params.password,
+        host=params.host, port=params.port, database=params.db))
+
+    if params.file:
+        ingest(params.file, params.table_name, engine)
+        return
+
+    with tempfile.TemporaryDirectory() as directory:
+        ingest(download(params.url, directory), params.table_name, engine)
+
+
+if __name__ == '__main__':
+    main(parse_args())
